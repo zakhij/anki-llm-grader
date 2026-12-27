@@ -169,6 +169,24 @@ class SettingsDialog(QDialog):
         self.instructions_edit.setMaximumHeight(140)
         right_l.addWidget(self.instructions_edit)
 
+        self.gen_check = QCheckBox(
+            "Generate a fresh question for each review (the card's own "
+            "content is the fallback)"
+        )
+        self.gen_check.toggled.connect(self._gen_toggled)
+        right_l.addWidget(self.gen_check)
+        self.gen_instructions_edit = QPlainTextEdit()
+        self.gen_instructions_edit.setPlaceholderText(
+            "What to generate. Example: Write a new short English sentence "
+            "that tests the grammar point in field 'Structure', modeled on "
+            "the 'Examples' field; the reference answer is its translation. "
+            "Templates can mark elements with data-llm-question / "
+            "data-llm-answer to show the generated text in place."
+        )
+        self.gen_instructions_edit.setMinimumHeight(70)
+        self.gen_instructions_edit.setMaximumHeight(110)
+        right_l.addWidget(self.gen_instructions_edit)
+
         kb_row = QHBoxLayout()
         kb_row.addWidget(QLabel("Accent keyboard under the answer box:"))
         self.kb_box = QComboBox()
@@ -292,8 +310,8 @@ class SettingsDialog(QDialog):
         )
         enabled = self._current_row is not None
         for w in (self.name_edit, self.notetype_list, self.prefix_edit,
-                  self.field_list, self.instructions_edit, self.kb_box,
-                  self.override_group):
+                  self.field_list, self.instructions_edit, self.gen_check,
+                  self.kb_box, self.override_group):
             w.setEnabled(enabled)
 
         self.name_edit.setText(p.get("name") or "")
@@ -312,6 +330,9 @@ class SettingsDialog(QDialog):
         self.prefix_edit.setText(", ".join(custom))
 
         self.instructions_edit.setPlainText(p.get("grading_instructions") or "")
+        self.gen_check.setChecked(bool(p.get("generate")))
+        self.gen_instructions_edit.setPlainText(p.get("generation_instructions") or "")
+        self._gen_toggled()
 
         # Pre-v0.5 forms (global toggle, boolean true) read as "french" so an
         # existing setup keeps its keyboard until saved with an explicit value.
@@ -338,6 +359,11 @@ class SettingsDialog(QDialog):
 
         self._loading = False
         self._refresh_fields(p.get("card_fields") or [])
+
+    def _gen_toggled(self, *_args) -> None:
+        self.gen_instructions_edit.setEnabled(
+            self.gen_check.isEnabled() and self.gen_check.isChecked()
+        )
 
     def _selected_prefixes(self) -> List[str]:
         prefixes: List[str] = []
@@ -401,6 +427,15 @@ class SettingsDialog(QDialog):
             if self.field_list.item(i).checkState() == Qt.CheckState.Checked
         ]
         p["grading_instructions"] = self.instructions_edit.toPlainText().strip()
+        if self.gen_check.isChecked():
+            p["generate"] = True
+        else:
+            p.pop("generate", None)
+        gen_instructions = self.gen_instructions_edit.toPlainText().strip()
+        if gen_instructions:
+            p["generation_instructions"] = gen_instructions
+        else:
+            p.pop("generation_instructions", None)
         layout = KEYBOARD_ITEMS[self.kb_box.currentIndex()][1]
         if layout:
             p["accent_keyboard"] = layout

@@ -87,6 +87,14 @@ local model for easy decks, Claude for hard ones. And after any grading you
 can ask a **follow-up question** ("why is that wrong?") answered in the
 context of your attempt and the feedback.
 
+Memorizing the card instead of learning the skill? Turn on **generate** for
+a profile and every review shows a **freshly generated question** that tests
+the same thing as the card — a new sentence for the same grammar point, say —
+prepared a few cards ahead so there's no wait. Mark where it goes in your
+template with `data-llm-question` / `data-llm-answer`; the card's own content
+is the fallback whenever a question isn't ready, and grading judges your
+answer against what you were actually shown.
+
 Typing on a bare QWERTY? Each profile can enable an optional **accent
 keyboard** (default off), picked from preset layouts — currently French:
 clickable keycaps under the answer box, styled after
@@ -112,6 +120,12 @@ so the add-on bridges through Python:
 4. The result is pushed back with `web.eval(...)` and rendered. Widget state
    lives in a persistent JS object, so your text and feedback survive the
    question→answer flip.
+
+With `generate` on, `reviewer_did_show_question` looks a few cards ahead in
+the scheduler queue and generates their questions in the background; the
+widget swaps the question into `[data-llm-question]` only if you haven't
+started typing, and tells Python it did, so grading and follow-ups use the
+question you saw. Answering the card consumes it.
 
 Attempts are archived locally (`user_files/history.json`, capped per note);
 previously-attempted cards show a "last attempt" line. Nothing is written to

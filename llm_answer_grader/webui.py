@@ -21,6 +21,12 @@ CSS = """
   border-radius: 10px; background: #fafafa; }
 .night_mode .lag-box { background: #2c2c30; border-color: #444; }
 .lag-prev { font-size: 12.5px; color: #888; margin-bottom: 8px; }
+.lag-gen { font-size: 12.5px; color: #888; margin-bottom: 8px; }
+.lag-gen.failed { color: #c0392b; }
+.night_mode .lag-gen.failed { color: #e77; }
+.lag-genq { font-size: 18px; line-height: 1.45; margin-bottom: 10px; }
+.lag-q-pending { color: #aaa; }
+.lag-link { text-decoration: underline; cursor: pointer; }
 .lag-textarea { width: 100%; box-sizing: border-box; min-height: 64px; resize: vertical;
   font: inherit; padding: 8px; border: 1px solid #c8c8c8; border-radius: 6px;
   background: #fff; color: inherit; }
@@ -107,22 +113,164 @@ JS = r"""
 
   window.LLMGrader = {
     state: null,
+    genTimeoutMs: 12000,  // then fall back to the card's own question
 
     reset: function (cardId) {
+      if (this._genTimer) { clearTimeout(this._genTimer); this._genTimer = null; }
       this.state = { cardId: cardId, text: "", status: "idle",
                      feedback: null, error: null, prev: null,
                      fuQuestion: "", fuAnswer: null, fuError: null,
-                     fuStatus: "idle" };
+                     fuStatus: "idle",
+                     // Generated question: none | pending | applied | skipped | failed
+                     gen: null, genStatus: "none", genError: null, genNote: null,
+                     qHidden: false, ownQuestion: null };
     },
 
-    mount: function (cardId, prev, labels, keyboard) {
+    mount: function (cardId, prev, labels, keyboard, gen, side, opts) {
       if (!this.state || this.state.cardId !== cardId) this.reset(cardId);
+      this.opts = opts || {};
       this.state.prev = prev;
       this.labels = labels || {};
       this.keyboard = keyboard
         ? Array.from(keyboard).filter(function (c) { return c.trim(); })
         : null;
+      this.side = side || "question";
+      this.syncGeneration(gen);
       this.render();
+      this.applyGeneration();
+      this.holdQuestion();
+      this.applyAnswerKey();
+    },
+
+    // With "hide_answer_when_graded", the template's [data-llm-answer] answer
+    // key is folded away once the learner has feedback (which already shows a
+    // better version when needed), behind a "Show answer key" link.
+    applyAnswerKey: function () {
+      var s = this.state, self = this;
+      if (!s || this.side !== "answer") return;
+      var a = document.querySelector("[data-llm-answer]");
+      if (!a) return;
+      var hide = !!(this.opts.hideAnswerWhenGraded && s.feedback && !s.answerShown);
+      a.style.display = hide ? "none" : "";
+      var link = document.getElementById("lag-show-answer");
+      if (hide && !link) {
+        link = el("div", "lag-gen lag-link", "Show answer key");
+        link.id = "lag-show-answer";
+        link.addEventListener("click", function () {
+          s.answerShown = true;
+          self.applyAnswerKey();
+        });
+        a.parentNode.insertBefore(link, a.nextSibling);
+      } else if (!hide && link) {
+        link.parentNode.removeChild(link);
+      }
+    },
+
+    // While a generation is pending on a template with [data-llm-question],
+    // the card's own question is held back (no flash of the old one), until
+    // it arrives, fails, times out, or the learner asks for the card's own.
+    holdQuestion: function () {
+      var s = this.state;
+      if (s.genStatus !== "pending" || this.side !== "question") return;
+      var q = document.querySelector("[data-llm-question]");
+      if (!q) return;
+      if (!q.classList.contains("lag-q-pending")) {
+        s.ownQuestion = q.textContent;
+        q.classList.add("lag-q-pending");
+        q.textContent = "…";
+      }
+      if (!s.qHidden) { s.qHidden = true; this.render(); }
+      var self = this, cardId = s.cardId;
+      if (!this._genTimer) {
+        this._genTimer = setTimeout(function () {
+          self._genTimer = null;
+          var st = self.state;
+          if (st && st.cardId === cardId && st.genStatus === "pending") {
+            self.useOwnQuestion("skipped", "That took too long — here's the card's own question.");
+          }
+        }, this.genTimeoutMs);
+      }
+    },
+
+    useOwnQuestion: function (status, note) {
+      var s = this.state;
+      if (!s || s.genStatus !== "pending") return;
+      s.genStatus = status;
+      s.genNote = note || null;
+      var q = document.querySelector("[data-llm-question].lag-q-pending");
+      if (q) {
+        q.classList.remove("lag-q-pending");
+        if (s.ownQuestion != null) q.textContent = s.ownQuestion;
+      }
+      s.qHidden = false;
+      this.render();
+    },
+
+    // A generated question replaces the card's own only before the learner
+    // engages with it: once they type (with the card's question visible) or
+    // flip, the card's question stands.
+    syncGeneration: function (gen) {
+      var s = this.state;
+      if (s.genStatus === "applied" || s.genStatus === "skipped") return;
+      if (this.side !== "question") {
+        if (s.genStatus === "pending") s.genStatus = "skipped";
+        return;
+      }
+      if (gen && gen.question) this.useGeneration(gen);
+      else if (gen && gen.pending) s.genStatus = "pending";
+    },
+
+    useGeneration: function (gen) {
+      var s = this.state;
+      s.gen = gen;
+      s.genStatus = "applied";
+      if (typeof pycmd !== "undefined") {
+        pycmd("llm_grader:genshown:" + JSON.stringify({ cardId: s.cardId, genId: gen.id }));
+      }
+    },
+
+    showGeneration: function (data) {
+      var s = this.state;
+      if (!s || data.cardId !== s.cardId || !data.gen) return;
+      if (s.genStatus !== "pending" && s.genStatus !== "none") return;
+      if (this.side !== "question" || (!s.qHidden && (s.text || "").trim())) {
+        s.genStatus = "skipped";
+      } else {
+        this.useGeneration(data.gen);
+      }
+      s.qHidden = false;
+      this.render();
+      this.applyGeneration();
+    },
+
+    generationFailed: function (data) {
+      var s = this.state;
+      if (!s || data.cardId !== s.cardId) return;
+      if (s.genStatus !== "pending" && s.genStatus !== "none") return;
+      s.genError = data.message;
+      if (s.genStatus === "pending") {
+        this.useOwnQuestion("failed");
+      } else {
+        s.genStatus = "failed";
+        this.render();
+      }
+    },
+
+    // Templates opt in by marking elements: [data-llm-question] gets the
+    // generated question, [data-llm-answer] (answer side) the reference
+    // answer. Without them, render() shows both inside the widget instead.
+    applyGeneration: function () {
+      var s = this.state;
+      if (!s || s.genStatus !== "applied") return;
+      var q = document.querySelector("[data-llm-question]");
+      if (q) {
+        q.classList.remove("lag-q-pending");
+        q.textContent = s.gen.question;
+      }
+      if (this.side === "answer") {
+        var a = document.querySelector("[data-llm-answer]");
+        if (a) a.textContent = s.gen.answer || "";
+      }
     },
 
     submit: function () {
@@ -144,6 +292,7 @@ JS = r"""
       s.feedback = data.grading;
       s.error = null;
       this.render();
+      this.applyAnswerKey();
       this.unfocus();  // free the keyboard for Anki's rating shortcuts
     },
 
@@ -237,6 +386,34 @@ JS = r"""
       var self = this;
       root.innerHTML = "";
       var box = el("div", "lag-box");
+
+      if (s.genStatus === "pending" && s.qHidden) {
+        var wait = el("div", "lag-gen", "Writing a fresh question… ");
+        var own = el("span", "lag-link", "use the card's own");
+        own.addEventListener("click", function () { self.useOwnQuestion("skipped"); });
+        wait.appendChild(own);
+        box.appendChild(wait);
+      } else if (s.genStatus === "pending") {
+        box.appendChild(el("div", "lag-gen",
+          "Writing a fresh question… (start typing to keep this one)"));
+      } else if (s.genStatus === "failed") {
+        box.appendChild(el("div", "lag-gen failed",
+          "Couldn't generate a fresh question: " + s.genError));
+      } else if (s.genStatus === "skipped" && s.genNote) {
+        box.appendChild(el("div", "lag-gen", s.genNote));
+      } else if (s.genStatus === "applied") {
+        box.appendChild(el("div", "lag-gen", "Fresh question for this review"));
+        if (!document.querySelector("[data-llm-question]")) {
+          box.appendChild(el("div", "lag-genq", s.gen.question));
+        }
+        if (this.side === "answer" && s.gen.answer &&
+            !document.querySelector("[data-llm-answer]")) {
+          var ref = el("div", "lag-corrected");
+          ref.appendChild(el("span", "lag-label", "Reference answer"));
+          ref.appendChild(document.createTextNode(s.gen.answer));
+          box.appendChild(ref);
+        }
+      }
 
       if (s.prev && !s.feedback) {
         var when = new Date(s.prev.ts * 1000).toLocaleDateString();
@@ -382,6 +559,9 @@ def widget_html(
     prev_entry: Optional[Dict[str, Any]],
     labels: Optional[Dict[str, Any]] = None,
     keyboard: Optional[str] = None,
+    gen: Optional[Dict[str, Any]] = None,
+    side: str = "question",
+    opts: Optional[Dict[str, Any]] = None,
 ) -> str:
     prev = None
     if prev_entry:
@@ -394,5 +574,6 @@ def widget_html(
         f"<style id='lag-style'>{CSS}</style>"
         "<div id='lag-root'></div>"
         f"<script>{JS}\nLLMGrader.mount({_js_json(card_id)}, {_js_json(prev)}, "
-        f"{_js_json(labels or {})}, {_js_json(keyboard)});</script>"
+        f"{_js_json(labels or {})}, {_js_json(keyboard)}, {_js_json(gen)}, "
+        f"{_js_json(side)}, {_js_json(opts or {})});</script>"
     )

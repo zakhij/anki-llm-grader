@@ -1,5 +1,6 @@
 # LLM grading logic. Pure module: no aqt/anki imports, so it can be
 # unit-tested outside Anki. Called from a background thread (see __init__.py).
+# Also generates fresh questions for profiles with "generate" enabled.
 #
 # Two providers:
 #   "anthropic"          — Claude Messages API (default; structured outputs +
@@ -12,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -91,9 +92,49 @@ JSON_INSTRUCTION = """
 Respond with ONLY a JSON object — no markdown fences, no prose — with exactly these keys:
 {"verdict": "correct|minor_issues|significant_errors|incorrect", "score": <integer 0-100>, "corrected_version": "<string>", "feedback": ["<string>", ...], "alternatives": ["<string>", ...], "suggested_rating": "again|hard|good|easy"}"""
 
+# Question generation: a fresh item per review that tests the same thing as
+# the card, so the learner can't memorize one fixed prompt.
+GENERATION_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "question": {
+            "type": "string",
+            "description": "The new item exactly as the learner should see it.",
+        },
+        "reference_answer": {
+            "type": "string",
+            "description": "One good answer to the new item.",
+        },
+    },
+    "required": ["question", "reference_answer"],
+    "additionalProperties": False,
+}
+
+GENERATION_SYSTEM = """You write fresh practice items for a flashcard during an Anki review. The card describes what is being practiced; write ONE new item that tests exactly the same knowledge, in the same format and at the same difficulty, but with a different context and wording than the card's own content and the recently shown items.
+
+Rules:
+- The question is shown to the learner as-is: no labels, hints, answers or explanations in it, unless the card's own examples include such markers.
+- Keep it as short and natural as the card's examples.
+- reference_answer is one good answer — the one a strong learner would give."""
+
+GENERATION_JSON_INSTRUCTION = """
+
+Respond with ONLY a JSON object — no markdown fences, no prose — with exactly these keys:
+{"question": "<string>", "reference_answer": "<string>"}"""
+
+DEFAULT_GENERATION_INSTRUCTIONS = (
+    "Write a new question that tests the same knowledge as this card, "
+    "plus a reference answer."
+)
+
 
 class GraderError(Exception):
-    """User-facing grading failure. str(e) is safe to show in the UI."""
+    """User-facing grading failure. str(e) is safe to show in the UI.
+    transient: worth retrying (timeouts, dropped connections, 429, 5xx)."""
+
+    def __init__(self, message: str, transient: bool = False) -> None:
+        super().__init__(message)
+        self.transient = transient
 
 
 def _provider(config: Dict[str, Any]) -> str:
@@ -153,15 +194,11 @@ def match_profile(
     return None
 
 
-def build_user_message(
+def _card_block(
     profile: Dict[str, Any],
     fields: Dict[str, str],
-    attempt: str,
     template: Optional[str] = None,
 ) -> str:
-    instructions = (profile.get("grading_instructions") or "").strip() or (
-        "Grade the learner's answer against the card content below."
-    )
     include = profile.get("card_fields") or list(fields.keys())
     lines = [
         f"{name}: {fields[name]}"
@@ -171,12 +208,48 @@ def build_user_message(
     if template:
         # Disambiguates which card of a multi-card note type is being reviewed.
         lines.append(f"(card template: {template})")
-    card_block = "\n".join(lines) or "(no card fields)"
-    return (
-        f"{instructions}\n\n"
-        f"Card content:\n{card_block}\n\n"
-        f"Learner's answer:\n{attempt}"
+    return "\n".join(lines) or "(no card fields)"
+
+
+def build_user_message(
+    profile: Dict[str, Any],
+    fields: Dict[str, str],
+    attempt: str,
+    template: Optional[str] = None,
+    generated: Optional[Dict[str, Any]] = None,
+) -> str:
+    instructions = (profile.get("grading_instructions") or "").strip() or (
+        "Grade the learner's answer against the card content below."
     )
+    msg = f"{instructions}\n\nCard content:\n{_card_block(profile, fields, template)}\n\n"
+    if generated:
+        msg += (
+            "For this review the learner was shown a freshly generated question "
+            "instead of the card's own content. Grade the answer against it:\n"
+            f"Question shown: {generated.get('question', '')}\n"
+            f"Reference answer: {generated.get('reference_answer', '')}\n\n"
+        )
+    return msg + f"Learner's answer:\n{attempt}"
+
+
+def build_generation_message(
+    profile: Dict[str, Any],
+    fields: Dict[str, str],
+    recent: Optional[List[str]] = None,
+    template: Optional[str] = None,
+) -> str:
+    instructions = (
+        (profile.get("generation_instructions") or "").strip()
+        or DEFAULT_GENERATION_INSTRUCTIONS
+    )
+    msg = f"{instructions}\n\nCard content:\n{_card_block(profile, fields, template)}"
+    if recent:
+        listed = "\n".join(f"- {q}" for q in recent)
+        msg += (
+            "\n\nRecently shown items (don't repeat or closely paraphrase "
+            f"these):\n{listed}"
+        )
+    return msg
 
 
 def _build_system(config: Dict[str, Any], provider: str) -> str:
@@ -196,13 +269,45 @@ def grade(
     fields: Dict[str, str],
     attempt: str,
     template: Optional[str] = None,
+    generated: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Blocking LLM call. Returns the normalized grading dict."""
     cfg = effective_config(config, profile)
     provider = _provider(cfg)
     if provider == "openai_compatible":
-        return _grade_openai_compatible(cfg, profile, fields, attempt, template)
-    return _grade_anthropic(cfg, profile, fields, attempt, template)
+        return _grade_openai_compatible(cfg, profile, fields, attempt, template, generated)
+    return _grade_anthropic(cfg, profile, fields, attempt, template, generated)
+
+
+def generate(
+    config: Dict[str, Any],
+    profile: Dict[str, Any],
+    fields: Dict[str, str],
+    recent: Optional[List[str]] = None,
+    template: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Blocking LLM call. Returns {"question", "reference_answer", "model"}."""
+    cfg = effective_config(config, profile)
+    if (profile.get("generation_model") or "").strip():
+        cfg["model"] = profile["generation_model"].strip()
+    provider = _provider(cfg)
+    system = GENERATION_SYSTEM
+    if provider == "openai_compatible":
+        system += GENERATION_JSON_INSTRUCTION
+    user_msg = build_generation_message(profile, fields, recent, template)
+    if provider == "openai_compatible":
+        parsed, model = _openai_structured(cfg, system, user_msg, GENERATION_SCHEMA, "question")
+    else:
+        body = _anthropic_body(cfg, system, user_msg, GENERATION_SCHEMA)
+        parsed, model = _anthropic_structured(cfg, body, "write a question")
+    question = str(parsed.get("question") or "").strip()
+    if not question:
+        raise GraderError("The model returned an empty question.")
+    return {
+        "question": question,
+        "reference_answer": str(parsed.get("reference_answer") or "").strip(),
+        "model": model,
+    }
 
 
 def follow_up(
@@ -212,6 +317,7 @@ def follow_up(
     attempt: str,
     grading: Dict[str, Any],
     question: str,
+    generated: Optional[Dict[str, Any]] = None,
 ) -> str:
     """One grounded clarification question about a grading. Returns plain text."""
     cfg = effective_config(config, profile)
@@ -229,7 +335,7 @@ def follow_up(
         ensure_ascii=False,
     )
     user_msg = (
-        build_user_message(profile, fields, attempt)
+        build_user_message(profile, fields, attempt, generated=generated)
         + f"\n\nYour grading was:\n{grading_summary}"
         + f"\n\nLearner's follow-up question:\n{question}"
     )
@@ -259,7 +365,7 @@ def _text_call(
             body["max_completion_tokens"] = body.pop("max_tokens")
             resp = _post(f"{base}/chat/completions", headers=headers, body=body, config=config)
         if resp.status_code != 200:
-            raise GraderError(_http_error_message(resp))
+            raise _http_error(resp)
         try:
             text = resp.json()["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError):
@@ -285,7 +391,7 @@ def _text_call(
             config=config,
         )
         if resp.status_code != 200:
-            raise GraderError(_http_error_message(resp))
+            raise _http_error(resp)
         data = resp.json()
         if data.get("stop_reason") == "refusal":
             raise GraderError("The model declined to answer this question.")
@@ -302,41 +408,42 @@ def _text_call(
 # Anthropic (Claude Messages API)
 # --------------------------------------------------------------------------
 
-def build_anthropic_request_body(
-    config: Dict[str, Any],
-    profile: Dict[str, Any],
-    fields: Dict[str, str],
-    attempt: str,
-    template: Optional[str] = None,
+def _anthropic_body(
+    config: Dict[str, Any], system: str, user_msg: str, schema: Dict[str, Any]
 ) -> Dict[str, Any]:
     body: Dict[str, Any] = {
         "model": config.get("model") or DEFAULT_MODEL,
         "max_tokens": int(config.get("max_tokens") or 2000),
-        "system": _build_system(config, "anthropic"),
-        "messages": [
-            {
-                "role": "user",
-                "content": build_user_message(profile, fields, attempt, template),
-            }
-        ],
-        "output_config": {
-            "format": {"type": "json_schema", "schema": GRADING_SCHEMA}
-        },
+        "system": system,
+        "messages": [{"role": "user", "content": user_msg}],
+        "output_config": {"format": {"type": "json_schema", "schema": schema}},
     }
     if config.get("adaptive_thinking", True):
         body["thinking"] = {"type": "adaptive"}
     return body
 
 
-def _grade_anthropic(
+def build_anthropic_request_body(
     config: Dict[str, Any],
     profile: Dict[str, Any],
     fields: Dict[str, str],
     attempt: str,
     template: Optional[str] = None,
+    generated: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    return _anthropic_body(
+        config,
+        _build_system(config, "anthropic"),
+        build_user_message(profile, fields, attempt, template, generated),
+        GRADING_SCHEMA,
+    )
+
+
+def _anthropic_structured(
+    config: Dict[str, Any], body: Dict[str, Any], action: str
+) -> Tuple[Dict[str, Any], str]:
+    """POST a structured-output request; returns (parsed JSON, model name)."""
     key = _resolve_key(config, "anthropic")
-    body = build_anthropic_request_body(config, profile, fields, attempt, template)
     resp = _post(
         ANTHROPIC_API_URL,
         headers={
@@ -348,12 +455,12 @@ def _grade_anthropic(
         config=config,
     )
     if resp.status_code != 200:
-        raise GraderError(_http_error_message(resp))
+        raise _http_error(resp)
 
     data = resp.json()
     stop = data.get("stop_reason")
     if stop == "refusal":
-        raise GraderError("The model declined to grade this answer.")
+        raise GraderError(f"The model declined to {action}.")
     if stop == "max_tokens":
         raise GraderError("Response was cut off; raise max_tokens in the config.")
 
@@ -363,8 +470,21 @@ def _grade_anthropic(
     )
     if not text:
         raise GraderError("The model returned an empty response. Try again.")
-    grading = _normalize_grading(_parse_grading_text(text))
-    grading["model"] = data.get("model", body["model"])
+    return _parse_grading_text(text), data.get("model", body["model"])
+
+
+def _grade_anthropic(
+    config: Dict[str, Any],
+    profile: Dict[str, Any],
+    fields: Dict[str, str],
+    attempt: str,
+    template: Optional[str] = None,
+    generated: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    body = build_anthropic_request_body(config, profile, fields, attempt, template, generated)
+    parsed, model = _anthropic_structured(config, body, "grade this answer")
+    grading = _normalize_grading(parsed)
+    grading["model"] = model
     return grading
 
 
@@ -378,7 +498,28 @@ def _grade_openai_compatible(
     fields: Dict[str, str],
     attempt: str,
     template: Optional[str] = None,
+    generated: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    parsed, model = _openai_structured(
+        config,
+        _build_system(config, "openai_compatible"),
+        build_user_message(profile, fields, attempt, template, generated),
+        GRADING_SCHEMA,
+        "grading",
+    )
+    grading = _normalize_grading(parsed)
+    grading["model"] = model
+    return grading
+
+
+def _openai_structured(
+    config: Dict[str, Any],
+    system: str,
+    user_msg: str,
+    schema: Dict[str, Any],
+    schema_name: str,
+) -> Tuple[Dict[str, Any], str]:
+    """Structured-output call with capability negotiation; returns (parsed JSON, model name)."""
     key = _resolve_key(config, "openai_compatible")
     base = (config.get("openai_base_url") or DEFAULT_OPENAI_BASE_URL).rstrip("/")
     url = f"{base}/chat/completions"
@@ -391,11 +532,8 @@ def _grade_openai_compatible(
         "model": model,
         "max_tokens": int(config.get("max_tokens") or 2000),
         "messages": [
-            {"role": "system", "content": _build_system(config, "openai_compatible")},
-            {
-                "role": "user",
-                "content": build_user_message(profile, fields, attempt, template),
-            },
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_msg},
         ],
     }
 
@@ -408,9 +546,9 @@ def _grade_openai_compatible(
             body["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "grading",
+                    "name": schema_name,
                     "strict": True,
-                    "schema": GRADING_SCHEMA,
+                    "schema": schema,
                 },
             }
         elif rf_mode == "json_object":
@@ -436,7 +574,7 @@ def _grade_openai_compatible(
         break
 
     if resp.status_code != 200:
-        raise GraderError(_http_error_message(resp))
+        raise _http_error(resp)
 
     data = resp.json()
     try:
@@ -446,9 +584,7 @@ def _grade_openai_compatible(
     text = message.get("content") or ""
     if not text.strip():
         raise GraderError("The model returned an empty response. Try again.")
-    grading = _normalize_grading(_parse_grading_text(text))
-    grading["model"] = data.get("model", model)
-    return grading
+    return _parse_grading_text(text), data.get("model", model)
 
 
 # --------------------------------------------------------------------------
@@ -460,11 +596,12 @@ def _post(url: str, headers: Dict[str, str], body: Dict[str, Any], config: Dict[
     try:
         return requests.post(url, headers=headers, json=body, timeout=timeout)
     except requests.exceptions.Timeout:
-        raise GraderError("Request timed out. Try again.")
+        raise GraderError("Request timed out. Try again.", transient=True)
     except requests.exceptions.ConnectionError:
         raise GraderError(
             f"Could not reach {url.split('/chat/')[0].split('/v1/')[0]}. "
-            "Check your connection (and that the server is running, if local)."
+            "Check your connection (and that the server is running, if local).",
+            transient=True,
         )
 
 
@@ -479,13 +616,13 @@ def _parse_grading_text(text: str) -> Dict[str, Any]:
     except ValueError:
         m = re.search(r"\{.*\}", cleaned, re.DOTALL)
         if not m:
-            raise GraderError("Could not parse the grading response. Try again.")
+            raise GraderError("Could not parse the model's response. Try again.")
         try:
             parsed = json.loads(m.group(0))
         except ValueError:
-            raise GraderError("Could not parse the grading response. Try again.")
+            raise GraderError("Could not parse the model's response. Try again.")
     if not isinstance(parsed, dict):
-        raise GraderError("Could not parse the grading response. Try again.")
+        raise GraderError("Could not parse the model's response. Try again.")
     return parsed
 
 
@@ -541,6 +678,13 @@ def _error_detail(resp) -> str:
         return str(err)
     except ValueError:
         return resp.text[:300] if hasattr(resp, "text") else ""
+
+
+def _http_error(resp) -> GraderError:
+    return GraderError(
+        _http_error_message(resp),
+        transient=resp.status_code == 429 or resp.status_code >= 500,
+    )
 
 
 def _http_error_message(resp) -> str:

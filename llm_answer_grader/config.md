@@ -49,6 +49,32 @@ Each entry in **profiles** targets some of your cards:
   row, lexilogos-style; a click inserts the letter at the cursor.
   Per-profile, so your French deck can have one while other decks don't.
 
+- **generate**: `true` to show a freshly generated question on each review
+  instead of the card's own (default off). The card's fields describe what is
+  being practiced; the model writes a new item testing the same thing, in a
+  new context, and avoids the last dozen it wrote for that note. Questions are
+  prepared a few cards ahead in the background. If one isn't ready, you start
+  typing first, or generation fails, the card's own content is used — nothing
+  breaks.
+- **generation_instructions**: Plain-English description of what to
+  generate, e.g. *"Write a new short English sentence that tests the grammar
+  point in field 'Structure', modeled on the 'Examples' field; the reference
+  answer is its French translation."*
+- **generation_model**: Optional model just for generation (e.g. a cheaper
+  one); otherwise the profile's/global model is used.
+
+Where the generated text appears: mark elements in your card template with
+`data-llm-question` (replaced by the generated question) and, on the back,
+`data-llm-answer` (replaced by its reference answer), e.g.
+`<div data-llm-question>{{Front}}</div>`. Without these markers both are shown
+inside the grader box instead. Grading then judges your answer against the
+question you were actually shown.
+
+- **hide_answer_when_graded**: `true` to fold away the `data-llm-answer`
+  answer key on the back once you've graded the card (the feedback already
+  shows a better version when you need one); a "Show answer key" link brings
+  it back. Ungraded cards still show it. Default off.
+
 The **first** matching profile wins, so put more specific prefixes before
 catch-alls.
 
@@ -80,5 +106,6 @@ Card fields of matched cards and your typed answers are sent to your chosen
 provider for grading — nothing else, and nothing is sent for cards without a
 matching profile. With a local server (Ollama/LM Studio) nothing leaves your
 machine at all. Attempt history is stored locally in the add-on's
-`user_files/history.json`. Cloud grading typically costs a fraction of a cent
-per card.
+`user_files/history.json` (recently generated questions in
+`generated.json`). Cloud grading typically costs a fraction of a cent per
+card; profiles with `generate` make one extra, smaller call per review.

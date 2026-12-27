@@ -260,6 +260,42 @@ widget state stays in sync. Character set is one config string
 (`accent_keyboard_chars`, default `àâæçéèêëîïôœùûüÿ`) — swap it for other
 languages.
 
+### D21. Generated questions per review (v0.6)
+Opt-in per profile (`generate`, `generation_instructions`, optional
+`generation_model`). Motivation: on fixed sentence cards the learner ends up
+recalling the stored answer instead of producing it; a card that names a
+*skill* (e.g. one grammar structure) plus a fresh item each review keeps the
+schedule on the skill. Design points:
+- **Placement is template opt-in.** `[data-llm-question]` / `[data-llm-answer]`
+  elements get `textContent` replaced; without markers the widget shows both
+  itself. The card's own content always renders first and is the fallback —
+  phones (no add-ons), offline, API errors all degrade to the plain card.
+- **Latency hidden by lookahead.** `reviewer_did_show_question` asks
+  `sched.get_queued_cards(fetch_limit=4)` and generates in the background
+  (max 4 in flight, 50 cached). The current card also generates on demand
+  in `card_will_show`; if it arrives while the question is up it's pushed
+  via `showGeneration`.
+- **Never swap under the learner.** A late generation is applied only if the
+  textarea is empty and the card hasn't been flipped; otherwise the card's own
+  question stands for this showing and the generation is kept for next time.
+- **Python knows what was shown.** The widget sends `genshown` with the
+  generation id; only then does grading/follow-up get the generated question
+  (`build_user_message(..., generated=...)`), the question go into
+  `user_files/generated.json` (last 12 per note, fed back as "don't repeat"),
+  and answering the card consume it.
+- **Network tasks stay off the collection worker.** `taskman.run_in_background`
+  defaults to `uses_collection=True`: a single-thread executor shared with
+  Anki's own QueryOps/CollectionOps. Prefetching 4 generations there stalled
+  Anki for seconds; a deck-overview refresh queued behind them then rendered
+  over the reviewer (state still "review", so its Study Now link hit the
+  reviewer's bridge and did nothing), and answering a card could hang in
+  "transition". All add-on API calls (grade, follow-up, generate) touch no
+  collection state in the background, so they run with `uses_collection=False`.
+- **Shared structured-call plumbing.** Grading and generation share
+  `_anthropic_structured` / `_openai_structured` (schema + capability
+  negotiation), each with its own schema (`GENERATION_SCHEMA`:
+  question + reference_answer).
+
 ---
 
 ## 3. Architecture
